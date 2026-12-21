@@ -1,0 +1,80 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="0.0.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "Building version: ${VER}"
+
+      - name: Build HuaweiWMI.kext, huawei-ctl, and HuaweiControl.app
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          MODULE_CACHE: ${{ runner.temp }}/swift-module-cache
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Verify built binaries
+        shell: bash
+        run: |
+          file build/HuaweiWMI.kext/Contents/MacOS/HuaweiWMI
+          file build/huawei-ctl
+          file build/HuaweiControl.app/Contents/MacOS/HuaweiControl
+          file build/HuaweiControl.app/Contents/Resources/AppIcon.icns
+          ./build/huawei-ctl --help
+
+      - name: Package release archives & SHA256SUMS
+        shell: bash
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/HuaweiWMI.kext "dist/HuaweiWMI-kext-${VER}.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/HuaweiControl.app "dist/HuaweiControl-app-${VER}.zip"
+          cp build/huawei-ctl "dist/huawei-ctl-${VER}"
+          (cd dist && shasum -a 256 "HuaweiWMI-kext-${VER}.zip" "HuaweiControl-app-${VER}.zip" "huawei-ctl-${VER}" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuaweiWMI-${{ steps.version.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/HuaweiWMI-kext-*.zip
+            dist/HuaweiControl-app-*.zip
+            dist/huawei-ctl-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
