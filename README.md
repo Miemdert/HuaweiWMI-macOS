@@ -30,3 +30,8 @@ huawei-ctl raw 0x0604              # send raw 64-bit HWMI command
 ```
 
 
+## Build from source
+```bash
+chmod +x build.sh
+./build.sh
+```
