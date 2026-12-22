@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit.ps
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
@@ -10,6 +11,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return preferred.lowercased().hasPrefix("ru")
     }()
 
+    struct BatteryStatus{
+        let percentage: Int
+        let isCharging: Bool
+        let isPluggedIn: Bool
+    }
+
+    func getBatteryStatus() -> BatteryStatus? {
+    guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+        return nil
+    }
+
+    for source in sources {
+        guard let info = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any],
+              let type = info[kIOPSTypeKey] as? String,
+              type == kIOPSInternalBatteryType else {
+            continue
+        }
+
+        let current = info[kIOPSCurrentCapacityKey] as? Int ?? 0
+        let max = info[kIOPSMaxCapacityKey] as? Int ?? 100
+        let percentage = max > 0 ? (current * 100) / max : 0
+
+        let isCharging = info[kIOPSIsChargingKey] as? Bool ?? false
+        let powerState = info[kIOPSPowerSourceStateKey] as? String
+        let isPluggedIn = (powerState == kIOPSACPowerValue)
+
+        return BatteryStatus(percentage: percentage, isCharging: isCharging, isPluggedIn: isPluggedIn)
+    }
+
+    return nil // Desktop Mac without a battery
+}
+
     private func L(_ en: String, _ ru: String) -> String {
         isRu ? ru : en
     }
@@ -17,6 +51,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(launchAgentID).plist")
+    }
+
+    @MainActor
+    func showPerformanceWarningAlert() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Error occured while turning on performance mode","Произошла ошибка при включении режима производительности")
+        alert.informativeText = L("The charger must be connected, and the battery charge level must be >20%.", "Зарядное устройство должно быть подключено и уровень заряда батареи должен быть >20%")
+        alert.addButton(withTitle: L("Continue", "Продолжить"))
+        alert.runModal()
     }
 
     private var isLaunchAtLoginEnabled: Bool {
@@ -187,8 +231,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit.target = self
         menu.addItem(quit)
     }
-
-    @objc private func togglePerf() { _ = runCLI(["perf", "toggle"]) }
+@MainActor
+    @objc private func togglePerf() { 
+        let bat = getBatteryStatus()
+        if let bat = bat, bat.isPluggedIn || bat.percentage >= 20 {
+             _ = runCLI(["perf", "toggle"])
+        } else {
+            showPerformanceWarningAlert()
+        }
+     }
     @objc private func toggleFn() { _ = runCLI(["fnlock", "toggle"]) }
     @objc private func setBatteryPreset(_ sender: NSMenuItem) {
         if let vals = sender.representedObject as? [Int], vals.count == 2 {

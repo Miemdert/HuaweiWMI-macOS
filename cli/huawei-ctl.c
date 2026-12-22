@@ -1,5 +1,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +46,11 @@ typedef struct {
     const char *labelEN;
     const char *labelRU;
 } TempZone;
+
+typedef struct {
+    int percentage;
+    int isPluggedIn;
+} BatteryStatus;
 
 static const TempZone kTempZones[] = {
     { 0x00, "cpu",  "CPU",      "CPU" },
@@ -242,6 +249,44 @@ static void print_usage(const char *prog) {
     }
 }
 
+static BatteryStatus getBatteryStatus(void) {
+    BatteryStatus status = { .percentage = -1, .isPluggedIn = 0 };
+    CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+    if (blob) {
+        CFArrayRef sources = IOPSCopyPowerSourcesList(blob);
+        if (sources) {
+            CFIndex count = CFArrayGetCount(sources);
+            for (CFIndex i = 0; i < count; i++) {
+                CFTypeRef ps = CFArrayGetValueAtIndex(sources, i);
+                CFDictionaryRef dict = IOPSGetPowerSourceDescription(blob, ps);
+                if (dict) {
+                    CFStringRef type = CFDictionaryGetValue(dict, CFSTR(kIOPSTypeKey));
+                    if (type && CFStringCompare(type, CFSTR(kIOPSInternalBatteryType), 0) == kCFCompareEqualTo) {
+                        CFNumberRef capacityNum = CFDictionaryGetValue(dict, CFSTR(kIOPSCurrentCapacityKey));
+                        CFNumberRef maxNum = CFDictionaryGetValue(dict, CFSTR(kIOPSMaxCapacityKey));
+                        if (capacityNum && maxNum) {
+                            int capacity = 0, maxCapacity = 0;
+                            if (CFNumberGetValue(capacityNum, kCFNumberIntType, &capacity) &&
+                                CFNumberGetValue(maxNum, kCFNumberIntType, &maxCapacity) &&
+                                maxCapacity > 0) {
+                                status.percentage = (capacity * 100) / maxCapacity;
+                            }
+                        }
+                        CFStringRef state = CFDictionaryGetValue(dict, CFSTR(kIOPSPowerSourceStateKey));
+                        if (state && CFStringCompare(state, CFSTR(kIOPSACPowerValue), 0) == kCFCompareEqualTo) {
+                            status.isPluggedIn = 1;
+                        }
+                        break; // Found internal battery
+                    }
+                }
+            }
+            CFRelease(sources);
+        }
+        CFRelease(blob);
+    }
+    return status;
+}
+
 int main(int argc, char **argv) {
     gIsRu = detect_russian();
 
@@ -280,7 +325,16 @@ int main(int argc, char **argv) {
             rc = get_perf(&cur);
             if (rc == 0) printf("%s\n", cur ? "on" : "off");
         } else if (strcmp(sub, "on") == 0) {
+            BatteryStatus bat = getBatteryStatus();
+                        if (bat.isPluggedIn || bat.percentage >= 20) {
             rc = set_perf(1);
+            } else {
+                fprintf(stderr, "%s\n", L(
+                    "Error: cannot enable performance mode on battery below 20%.",
+                    "Ошибка: невозможно включить производительный режим при заряде батареи ниже 20%."
+                ));
+                rc = 1;
+            }
             if (rc == 0) printf("perf: on\n");
         } else if (strcmp(sub, "off") == 0) {
             rc = set_perf(0);
