@@ -10,39 +10,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let preferred = Locale.preferredLanguages.first ?? "en"
         return preferred.lowercased().hasPrefix("ru")
     }()
+    private var isMenuOpen: Bool = false
 
-    struct BatteryStatus{
+    private var fanAndTempTask: Task<Void, Never>?
+
+    private var fanMenuItems: [NSMenuItem] = []
+    private var tempSummaryItem: NSMenuItem?
+    private var tempSubmenu: NSMenu?
+
+    struct BatteryStatus {
         let percentage: Int
         let isCharging: Bool
         let isPluggedIn: Bool
     }
 
     func getBatteryStatus() -> BatteryStatus? {
-    guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-          let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-        return nil
-    }
-
-    for source in sources {
-        guard let info = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any],
-              let type = info[kIOPSTypeKey] as? String,
-              type == kIOPSInternalBatteryType else {
-            continue
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
         }
 
-        let current = info[kIOPSCurrentCapacityKey] as? Int ?? 0
-        let max = info[kIOPSMaxCapacityKey] as? Int ?? 100
-        let percentage = max > 0 ? (current * 100) / max : 0
+        for source in sources {
+            guard let info = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any],
+                  let type = info[kIOPSTypeKey] as? String,
+                  type == kIOPSInternalBatteryType else {
+                continue
+            }
 
-        let isCharging = info[kIOPSIsChargingKey] as? Bool ?? false
-        let powerState = info[kIOPSPowerSourceStateKey] as? String
-        let isPluggedIn = (powerState == kIOPSACPowerValue)
+            let current = info[kIOPSCurrentCapacityKey] as? Int ?? 0
+            let max = info[kIOPSMaxCapacityKey] as? Int ?? 100
+            let percentage = max > 0 ? (current * 100) / max : 0
 
-        return BatteryStatus(percentage: percentage, isCharging: isCharging, isPluggedIn: isPluggedIn)
+            let isCharging = info[kIOPSPowerSourceStateKey] as? String == kIOPSIsChargingKey
+            let powerState = info[kIOPSPowerSourceStateKey] as? String
+            let isPluggedIn = (powerState == kIOPSACPowerValue)
+
+            return BatteryStatus(percentage: percentage, isCharging: isCharging, isPluggedIn: isPluggedIn)
+        }
+
+        return nil
     }
-
-    return nil // Desktop Mac without a battery
-}
 
     private func L(_ en: String, _ ru: String) -> String {
         isRu ? ru : en
@@ -57,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func showPerformanceWarningAlert() {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = L("Error occured while turning on performance mode","Произошла ошибка при включении режима производительности")
+        alert.messageText = L("Error occured while turning on performance mode", "Произошла ошибка при включении режима производительности")
         alert.informativeText = L("The charger must be connected, and the battery charge level must be >20%.", "Зарядное устройство должно быть подключено и уровень заряда батареи должен быть >20%")
         alert.addButton(withTitle: L("Continue", "Продолжить"))
         alert.runModal()
@@ -106,7 +113,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
         rebuildMenu()
+        startFanAndTempPolling() 
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        fanAndTempTask?.cancel()
+        fanAndTempTask = nil
     }
 
     private func tempDisplayName(_ key: String) -> String {
@@ -120,6 +135,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "tp0c": return "TP0C"
         case "tp04": return "TP04"
         default:     return key.uppercased()
+        }
+    }
+
+    private struct StatusSnapshot {
+        var perfOn = false
+        var fnOn = false
+        var battEnd = 100
+        var fanLines: [String] = []
+        var tempPairs: [(String, Int)] = []
+    }
+
+    private func parseStatusOutput(_ out: String) -> StatusSnapshot {
+        var snap = StatusSnapshot()
+        for line in out.components(separatedBy: "\n") {
+            if line.hasPrefix("perf: ") { snap.perfOn = line.hasSuffix("on") }
+            else if line.hasPrefix("fnlock: ") { snap.fnOn = line.hasSuffix("on") }
+            else if line.hasPrefix("battery: ") {
+                let parts = line.split(separator: " ")
+                if parts.count >= 3, let e = Int(parts[2]) { snap.battEnd = e }
+            } else if line.hasPrefix("fan0: ") {
+                snap.fanLines.append(line.replacingOccurrences(of: "fan0: ", with: L("Fan 1: ", "Вентилятор 1: ")))
+            } else if line.hasPrefix("fan1: ") {
+                snap.fanLines.append(line.replacingOccurrences(of: "fan1: ", with: L("Fan 2: ", "Вентилятор 2: ")))
+            } else if line.hasPrefix("temp_") {
+                let kv = line.dropFirst(5).components(separatedBy: ": ")
+                if kv.count == 2, let deg = Int(kv[1].split(separator: " ").first ?? "") {
+                    snap.tempPairs.append((kv[0], deg))
+                }
+            }
+        }
+        return snap
+    }
+
+    private func applyFanAndTempItems(tempPairs: [(String, Int)], fanLines: [String], createIfMissing: Bool) {
+        if createIfMissing {
+            fanMenuItems.removeAll()
+            tempSummaryItem = nil
+            tempSubmenu = nil
+
+            if !tempPairs.isEmpty || !fanLines.isEmpty {
+                menu.addItem(.separator())
+
+                for fanText in fanLines {
+                    let fanItem = NSMenuItem(title: fanText, action: nil, keyEquivalent: "")
+                    fanItem.isEnabled = false
+                    menu.addItem(fanItem)
+                    fanMenuItems.append(fanItem)
+                }
+
+                if !tempPairs.isEmpty {
+                    let summaryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                    let sub = NSMenu()
+                    summaryItem.submenu = sub
+                    menu.addItem(summaryItem)
+                    tempSummaryItem = summaryItem
+                    tempSubmenu = sub
+                }
+            }
+        }
+
+        for (idx, item) in fanMenuItems.enumerated() where idx < fanLines.count {
+            item.title = fanLines[idx]
+        }
+
+        if let summaryItem = tempSummaryItem, let sub = tempSubmenu, !tempPairs.isEmpty {
+            if let cpu = tempPairs.first(where: { $0.0 == "cpu" }) {
+                let bat = tempPairs.first(where: { $0.0 == "bat" })
+                summaryItem.title = bat != nil
+                    ? "CPU: \(cpu.1) °C  •  \(L("Battery", "Батарея")): \(bat!.1) °C"
+                    : "CPU: \(cpu.1) °C"
+            } else {
+                let first = tempPairs[0]
+                summaryItem.title = "\(tempDisplayName(first.0)): \(first.1) °C"
+            }
+
+            sub.removeAllItems()
+            for (k, v) in tempPairs {
+                let ti = NSMenuItem(title: "\(tempDisplayName(k)): \(v) °C", action: nil, keyEquivalent: "")
+                ti.isEnabled = false
+                sub.addItem(ti)
+            }
+        }
+    }
+
+    private func startFanAndTempPolling() {
+        fanAndTempTask?.cancel()
+        fanAndTempTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 сек
+                guard !Task.isCancelled, let self = self else { return }
+
+                let shouldPoll = await MainActor.run { self.isMenuOpen }
+                guard shouldPoll else { return }
+
+                let (rc, out) = self.runCLI(["status"])
+                guard rc == 0, !Task.isCancelled else { continue }
+
+                let snap = self.parseStatusOutput(out)
+                await MainActor.run {
+                    guard self.isMenuOpen, !Task.isCancelled else { return }
+                    self.applyFanAndTempItems(
+                        tempPairs: snap.tempPairs,
+                        fanLines: snap.fanLines,
+                        createIfMissing: false
+                    )
+                }
+            }
         }
     }
 
@@ -142,43 +264,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        var perfOn = false
-        var fnOn = false
-        var battEnd = 100
-        var fanLines: [String] = []
-        var tempPairs: [(String, Int)] = []
-
-        for line in out.components(separatedBy: "\n") {
-            if line.hasPrefix("perf: ") { perfOn = line.hasSuffix("on") }
-            else if line.hasPrefix("fnlock: ") { fnOn = line.hasSuffix("on") }
-            else if line.hasPrefix("battery: ") {
-                let parts = line.split(separator: " ")
-                if parts.count >= 3, let e = Int(parts[2]) { battEnd = e }
-            } else if line.hasPrefix("fan0: ") {
-                fanLines.append(line.replacingOccurrences(of: "fan0: ", with: L("Fan 1: ", "Вентилятор 1: ")))
-            } else if line.hasPrefix("fan1: ") {
-                fanLines.append(line.replacingOccurrences(of: "fan1: ", with: L("Fan 2: ", "Вентилятор 2: ")))
-            } else if line.hasPrefix("temp_") {
-                let kv = line.dropFirst(5).components(separatedBy: ": ")
-                if kv.count == 2, let deg = Int(kv[1].split(separator: " ").first ?? "") {
-                    tempPairs.append((kv[0], deg))
-                }
-            }
-        }
+        let snap = parseStatusOutput(out)
 
         let perfItem = NSMenuItem(title: L("Performance Mode (Fn+P)", "Производительный режим (Fn+P)"), action: #selector(togglePerf), keyEquivalent: "p")
         perfItem.target = self
-        perfItem.state = perfOn ? .on : .off
+        perfItem.state = snap.perfOn ? .on : .off
         menu.addItem(perfItem)
 
         let fnItem = NSMenuItem(title: L("Fn Lock (F1–F12 primary)", "Fn Lock (F1–F12 без Fn)"), action: #selector(toggleFn), keyEquivalent: "f")
         fnItem.target = self
-        fnItem.state = fnOn ? .on : .off
+        fnItem.state = snap.fnOn ? .on : .off
         menu.addItem(fnItem)
 
         menu.addItem(.separator())
 
-        let battHeader = NSMenuItem(title: L("Charge Limit: \(battEnd)%", "Лимит заряда: \(battEnd)%"), action: nil, keyEquivalent: "")
+        let battHeader = NSMenuItem(title: L("Charge Limit: \(snap.battEnd)%", "Лимит заряда: \(snap.battEnd)%"), action: nil, keyEquivalent: "")
         battHeader.isEnabled = false
         menu.addItem(battHeader)
 
@@ -192,33 +292,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem(title: title, action: #selector(setBatteryPreset(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = [s, e]
-            if battEnd == e { item.state = .on }
+            if snap.battEnd == e { item.state = .on }
             menu.addItem(item)
         }
 
-        if !tempPairs.isEmpty || !fanLines.isEmpty {
-            menu.addItem(.separator())
-            for fanText in fanLines {
-                let fanItem = NSMenuItem(title: fanText, action: nil, keyEquivalent: "")
-                fanItem.isEnabled = false
-                menu.addItem(fanItem)
-            }
-            if let cpu = tempPairs.first(where: { $0.0 == "cpu" }) {
-                let bat = tempPairs.first(where: { $0.0 == "bat" })
-                let summary = bat != nil
-                    ? "CPU: \(cpu.1) °C  •  \(L("Battery", "Батарея")): \(bat!.1) °C"
-                    : "CPU: \(cpu.1) °C"
-                let summaryItem = NSMenuItem(title: summary, action: nil, keyEquivalent: "")
-                let sub = NSMenu()
-                for (k, v) in tempPairs {
-                    let ti = NSMenuItem(title: "\(tempDisplayName(k)): \(v) °C", action: nil, keyEquivalent: "")
-                    ti.isEnabled = false
-                    sub.addItem(ti)
-                }
-                summaryItem.submenu = sub
-                menu.addItem(summaryItem)
-            }
-        }
+        applyFanAndTempItems(
+            tempPairs: snap.tempPairs,
+            fanLines: snap.fanLines,
+            createIfMissing: true
+        )
 
         menu.addItem(.separator())
         let loginItem = NSMenuItem(title: L("Launch at Login", "Автозапуск при входе"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
@@ -231,16 +313,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit.target = self
         menu.addItem(quit)
     }
-@MainActor
-    @objc private func togglePerf() { 
+
+    @MainActor
+    @objc private func togglePerf() {
         let bat = getBatteryStatus()
         if let bat = bat, bat.isPluggedIn || bat.percentage >= 20 {
-             _ = runCLI(["perf", "toggle"])
+            _ = runCLI(["perf", "toggle"])
         } else {
             showPerformanceWarningAlert()
         }
-     }
+    }
+
     @objc private func toggleFn() { _ = runCLI(["fnlock", "toggle"]) }
+
     @objc private func setBatteryPreset(_ sender: NSMenuItem) {
         if let vals = sender.representedObject as? [Int], vals.count == 2 {
             _ = runCLI(["battery", String(vals[0]), String(vals[1])])
