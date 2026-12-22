@@ -41,9 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let max = info[kIOPSMaxCapacityKey] as? Int ?? 100
             let percentage = max > 0 ? (current * 100) / max : 0
 
-            let isCharging = info[kIOPSPowerSourceStateKey] as? String == kIOPSIsChargingKey
             let powerState = info[kIOPSPowerSourceStateKey] as? String
             let isPluggedIn = (powerState == kIOPSACPowerValue)
+            let isCharging = (info[kIOPSIsChargingKey] as? Bool) ?? false
 
             return BatteryStatus(percentage: percentage, isCharging: isCharging, isPluggedIn: isPluggedIn)
         }
@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor
     func showPerformanceWarningAlert() {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L("Error occured while turning on performance mode", "Произошла ошибка при включении режима производительности")
@@ -115,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
         rebuildMenu()
-        startFanAndTempPolling() 
+        startFanAndTempPolling()
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -316,8 +317,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor
     @objc private func togglePerf() {
-        let bat = getBatteryStatus()
-        if let bat = bat, bat.isPluggedIn || bat.percentage >= 20 {
+        guard let bat = getBatteryStatus() else {
+            showPerformanceWarningAlert()
+            return
+        }
+
+        if bat.isPluggedIn && bat.percentage > 20 {
             _ = runCLI(["perf", "toggle"])
         } else {
             showPerformanceWarningAlert()
